@@ -2,7 +2,7 @@
 
 A wrapper contract that **mints 1 WETH for every 1 ETH deposited**, and lets users **unwrap all or part of their balance** by **burning WETH** and getting **the same amount of ETH** back.
 
-File: [`WETH.sol`](WETH.sol) — plain Solidity `^0.8.20`, no external libraries.
+File: [`WETH.sol`](WETH.sol) — Solidity `^0.8.20`, built on **OpenZeppelin Contracts `5.4.0`** (`ERC20` + `ReentrancyGuard`).
 
 ## 1. Why Wrap ETH?
 
@@ -10,147 +10,146 @@ ETH is the native coin of Ethereum, so it does **not** follow the ERC-20 token s
 
 WETH solves this: it is an ERC-20 token that is always worth exactly 1 ETH, because every WETH is backed by 1 ETH locked inside the contract.
 
-## 2. How It Works
+## 2. Why OpenZeppelin?
 
-| Action | Function | What happens |
+Instead of hand-writing the ERC-20 logic and the reentrancy lock, the contract inherits two audited, widely used OpenZeppelin contracts:
+
+| Library contract | What it gives us |
+|---|---|
+| `ERC20` | Token metadata, balances, allowances, `totalSupply`, `transfer` / `approve` / `transferFrom`, and the internal `_mint` / `_burn` helpers with their standard events and errors. |
+| `ReentrancyGuard` | The `nonReentrant` modifier that blocks a function from being called again before it finishes. |
+
+The custom code is now only the WETH-specific part: **wrap, unwrap, and the backing check**.
+
+## 3. Inherited vs Custom Functions
+
+### Inherited from OpenZeppelin `ERC20`
+
+| Function | Type | Purpose |
 |---|---|---|
-| **Wrap** | `deposit()` (payable) or send ETH directly (`receive()`) | Contract keeps the ETH and **mints** the same amount of WETH to the sender. |
-| **Unwrap** | `withdraw(amount)` | Contract **burns** `amount` WETH from the sender, **then** sends `amount` ETH back. |
-| **Use as ERC-20** | `transfer`, `approve`, `transferFrom`, `balanceOf`, `allowance`, `totalSupply` | Standard ERC-20 behaviour, `18` decimals, same as ETH. |
-| **Check backing** | `isFullyBacked()` | Returns `true` when the contract holds at least as much ETH as WETH in circulation. |
+| `name()` | view | Returns `"Wrapped Ether"` |
+| `symbol()` | view | Returns `"WETH"` |
+| `decimals()` | view | Returns `18`, same as ETH |
+| `totalSupply()` | view | Total WETH in circulation |
+| `balanceOf(account)` | view | WETH held by an address |
+| `allowance(owner, spender)` | view | How much `spender` may move for `owner` |
+| `transfer(to, amount)` | write | Send your WETH |
+| `approve(spender, amount)` | write | Allow another address to spend your WETH |
+| `transferFrom(from, to, amount)` | write | Spender moves approved WETH |
+| `_mint(to, amount)` | internal | Creates WETH, emits `Transfer(0x0, to, amount)` |
+| `_burn(from, amount)` | internal | Destroys WETH, emits `Transfer(from, 0x0, amount)` |
 
-**Example:** deposit `5 ETH` → get `5 WETH`. Call `withdraw(2 ether)` → `2 WETH` burned, `2 ETH` returned. You still hold `3 WETH`, and the contract still holds `3 ETH` as backing.
+Events `Transfer` and `Approval`, and errors such as `ERC20InsufficientBalance`, `ERC20InsufficientAllowance` and `ERC20InvalidReceiver`, also come from OpenZeppelin.
 
-## 3. The Backing Rule
+### Inherited from OpenZeppelin `ReentrancyGuard`
+
+| Item | Purpose |
+|---|---|
+| `nonReentrant` modifier | Locks the function while it runs; any re-entry reverts with `ReentrancyGuardReentrantCall()`. |
+
+### Custom (written in this contract)
+
+| Item | Purpose |
+|---|---|
+| `constructor()` | Sets token name `"Wrapped Ether"` and symbol `"WETH"` |
+| `receive()` | Wraps ETH sent directly to the contract |
+| `deposit()` | Wraps ETH: mints WETH 1:1 |
+| `withdraw(amount)` | Unwraps: burns WETH, then sends the same ETH back (partial allowed) |
+| `isFullyBacked()` | Checks `address(this).balance >= totalSupply()` |
+| `_deposit()` | Private shared mint logic used by `deposit()` and `receive()` |
+| `Deposit`, `Withdrawal` events | Track wraps and unwraps |
+| `ZeroAmount`, `InsufficientBalance`, `EthTransferFailed` errors | Clear revert reasons |
+
+There is **no owner**, no admin function, and no way to mint WETH without sending ETH.
+
+## 4. The Backing Rule
 
 > **The amount of WETH minted must always be backed by the same amount of ETH inside the contract.**
 
 ```
-address(this).balance >= totalSupply
+address(this).balance >= totalSupply()
 ```
-
-How the contract keeps this true:
 
 - ETH can only **enter** through `deposit()` / `receive()`, and each one **mints exactly `msg.value`**.
 - ETH can only **leave** through `withdraw()`, and it **burns exactly the amount sent out**.
-- There is **no owner**, no admin withdraw, and no other way to mint or move ETH out.
-- If the ETH transfer in `withdraw()` fails, the whole call **reverts**, so the burn is undone too. WETH is never burned without ETH being paid out, and ETH is never paid out without WETH being burned.
+- `_mint` and `_burn` are `internal` in OpenZeppelin, so outside callers cannot use them. This contract calls them only from `_deposit()` and `withdraw()`.
+- If the ETH transfer in `withdraw()` fails, the whole call **reverts**, so the burn is undone too.
 
 (The balance can only ever be *higher* than the supply, e.g. if someone force-sends ETH with `selfdestruct`. It can never be lower.)
 
-## 4. Safe Withdraw: Burn First, Then Send ETH
+## 5. Code Walkthrough
 
-`withdraw()` follows the **Checks → Effects → Interactions** pattern:
-
-```solidity
-function withdraw(uint256 amount) external nonReentrant {
-    // 1. Checks
-    if (amount == 0) revert ZeroAmount();
-    uint256 balance = balanceOf[msg.sender];
-    if (balance < amount) revert InsufficientBalance(balance, amount);
-
-    // 2. Effects: burn WETH first
-    _burn(msg.sender, amount);
-
-    // 3. Interaction: send the same amount of ETH last
-    (bool ok, ) = payable(msg.sender).call{value: amount}("");
-    if (!ok) revert EthTransferFailed();
-
-    emit Withdrawal(msg.sender, amount);
-}
-```
-
-### Reentrancy protection
-
-Sending ETH with `.call` hands control to the receiver. If the receiver is a malicious contract, its `receive()` can try to call `withdraw()` **again** before the first call finishes — this is a **reentrancy attack** (the bug behind the 2016 DAO hack).
-
-This contract has **two layers** of protection:
-
-1. **Burn before send** — the balance is already reduced before ETH leaves, so a re-entering call would see the lower balance and could not withdraw the same WETH twice.
-2. **`nonReentrant` guard** — a lock flag (`_status`) is set while `withdraw()` / `deposit()` run. Any re-entry reverts with `ReentrantCall()`, which also makes the outer transaction revert.
-
-## 5. Code Walkthrough (Part by Part)
-
-### 5.1 Token metadata
+### 5.1 Imports and inheritance
 
 ```solidity
-string public constant name = "Wrapped Ether";
-string public constant symbol = "WETH";
-uint8 public constant decimals = 18;
+import {ERC20} from "@openzeppelin/contracts@5.4.0/token/ERC20/ERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts@5.4.0/utils/ReentrancyGuard.sol";
+
+contract WETH is ERC20, ReentrancyGuard {
 ```
 
-- `name` and `symbol` are what wallets (MetaMask) and block explorers show.
-- `decimals = 18` because ETH also has 18 decimals. So `1 WETH = 10^18` smallest units, exactly like `1 ETH = 10^18 wei`. This is what makes the 1:1 mapping simple: `msg.value` in wei is minted directly as WETH units.
-- `constant` means the values are baked into the bytecode, cost no storage and can never change.
+- The `@5.4.0` in the path pins the exact OpenZeppelin version. Remix downloads it automatically from npm.
+- Named imports (`{ERC20}`) bring in only what is needed.
+- `is ERC20, ReentrancyGuard` makes WETH a full ERC-20 token with a reentrancy lock.
 
-### 5.2 Balances and supply
+### 5.2 Events and errors
 
 ```solidity
-uint256 public totalSupply;
-mapping(address => uint256) public balanceOf;
-mapping(address => mapping(address => uint256)) public allowance;
+event Deposit(address indexed account, uint256 amount);
+event Withdrawal(address indexed account, uint256 amount);
+
+error ZeroAmount();
+error InsufficientBalance(uint256 available, uint256 required);
+error EthTransferFailed();
 ```
 
-- `totalSupply` — total WETH that currently exists. It goes **up on deposit** and **down on withdraw**, so it must always equal the ETH locked in the contract.
-- `balanceOf[user]` — how much WETH each address holds.
-- `allowance[owner][spender]` — how much WETH `spender` is allowed to move on behalf of `owner` (used by DEXs and other contracts through `transferFrom`).
-- Because they are `public`, Solidity auto-creates free read functions `totalSupply()`, `balanceOf(address)` and `allowance(address,address)`.
+- `Deposit` / `Withdrawal` let wallets, explorers and apps track wraps and unwraps. (`Transfer` from OpenZeppelin is also emitted on every mint and burn.)
+- Custom errors are cheaper than revert strings and show the exact numbers when a withdraw is too large.
 
-### 5.3 Reentrancy guard
+### 5.3 Constructor
 
 ```solidity
-uint256 private constant NOT_ENTERED = 1;
-uint256 private constant ENTERED = 2;
-uint256 private _status = NOT_ENTERED;
-
-modifier nonReentrant() {
-    if (_status == ENTERED) revert ReentrantCall();
-    _status = ENTERED;
-    _;
-    _status = NOT_ENTERED;
-}
+constructor() ERC20("Wrapped Ether", "WETH") {}
 ```
 
-- `_status` is a lock flag.
-- When a protected function starts, the modifier checks the lock. If it is already `ENTERED`, someone is calling back in the middle of the function, so it reverts.
-- Otherwise it sets the lock, runs the function body (`_;`), and opens the lock again at the end.
-- `1` and `2` are used instead of `false`/`true` because changing a storage slot from non-zero to non-zero is cheaper in gas than from zero to non-zero.
+Passes the name and symbol to OpenZeppelin's `ERC20` constructor. `decimals()` is `18` by default, matching ETH, so `1 WETH = 10^18` units = `1 ETH = 10^18 wei`.
 
 ### 5.4 Wrapping: `receive()`, `deposit()` and `_deposit()`
 
 ```solidity
-receive() external payable {
+receive() external payable nonReentrant {
     _deposit();
 }
 
-function deposit() external payable {
+function deposit() external payable nonReentrant {
     _deposit();
 }
 
-function _deposit() private nonReentrant {
+function _deposit() private {
     if (msg.value == 0) revert ZeroAmount();
     _mint(msg.sender, msg.value);
     emit Deposit(msg.sender, msg.value);
 }
 ```
 
-- `payable` allows the function to receive ETH. The ETH sent (`msg.value`, in wei) is automatically added to the contract's balance **before** the code runs.
-- `deposit()` is the normal way to wrap. `receive()` runs when someone sends plain ETH with no function call (e.g. a simple MetaMask send to the contract address), so that ETH is wrapped too instead of being stuck.
-- Both call the same private `_deposit()`, so there is one single place where minting happens.
-- Sending `0` ETH reverts with `ZeroAmount`.
-- `_mint(msg.sender, msg.value)` creates exactly as much WETH as ETH just arrived → backing stays 1:1.
-- `Deposit` event lets apps and explorers track wraps.
+- `payable` lets the function receive ETH. The ETH (`msg.value`) is already in the contract when the code runs.
+- `deposit()` is the normal way to wrap. `receive()` runs when someone sends plain ETH without calling a function, so that ETH is wrapped too instead of getting stuck.
+- **No nested modifier conflict:** `nonReentrant` sits only on the two **external** entry points. The shared logic lives in the **private** `_deposit()`, which has no modifier. So the lock is taken once per call and never twice. (If `deposit()` called another `nonReentrant` function, the second lock check would revert.)
+- `_mint(msg.sender, msg.value)` creates exactly as much WETH as ETH arrived.
 
 ### 5.5 Unwrapping: `withdraw(amount)`
 
 ```solidity
 function withdraw(uint256 amount) external nonReentrant {
+    // Checks
     if (amount == 0) revert ZeroAmount();
-    uint256 balance = balanceOf[msg.sender];
+    uint256 balance = balanceOf(msg.sender);
     if (balance < amount) revert InsufficientBalance(balance, amount);
 
+    // Effects
     _burn(msg.sender, amount);
 
+    // Interaction
     (bool ok, ) = payable(msg.sender).call{value: amount}("");
     if (!ok) revert EthTransferFailed();
 
@@ -158,126 +157,59 @@ function withdraw(uint256 amount) external nonReentrant {
 }
 ```
 
-Line by line:
+It follows **Checks → Effects → Interactions**:
 
-1. `nonReentrant` — locks the function for the whole call.
-2. `amount == 0` → revert; unwrapping nothing makes no sense.
-3. Reads the caller's WETH balance and reverts with `InsufficientBalance(available, required)` if they ask for more than they have. Any amount up to the balance is allowed, so **part** of the balance can be unwrapped.
-4. `_burn(...)` — **first** destroys the WETH (balance and `totalSupply` go down).
-5. `.call{value: amount}("")` — **then** sends the same amount of ETH to the caller. `.call` is used instead of `.transfer()` because `.transfer()` only forwards 2300 gas, which can fail for smart-contract wallets.
-6. If the ETH send fails, `revert EthTransferFailed()` undoes **everything** in this call, including the burn. The user keeps their WETH and the contract keeps its ETH.
-7. `Withdrawal` event records the unwrap.
+1. **Checks** — reject `0`; reject amounts larger than the caller's WETH balance. Any amount up to the balance is fine, so **part** of the balance can be unwrapped.
+2. **Effects** — `_burn` destroys the WETH **first**, lowering the balance and `totalSupply()`.
+3. **Interaction** — only then is ETH sent with a low-level `.call`. `.call` is used instead of `.transfer()` because `.transfer()` forwards only 2300 gas and can fail for smart-contract wallets.
+4. If the ETH send fails, `EthTransferFailed()` reverts everything, including the burn.
 
-### 5.6 Backing check: `isFullyBacked()`
+**Reentrancy protection, two layers:**
+
+- Burn before send: a re-entering call would already see the lower balance.
+- `nonReentrant`: any attempt to call `withdraw()`, `deposit()` or `receive()` again from inside the ETH transfer reverts immediately, which also reverts the outer call.
+
+### 5.6 Backing check
 
 ```solidity
 function isFullyBacked() external view returns (bool) {
-    return address(this).balance >= totalSupply;
+    return address(this).balance >= totalSupply();
 }
 ```
 
-- `address(this).balance` = ETH held by the contract; `totalSupply` = WETH in circulation.
-- A free `view` function anyone can call to verify that every WETH is covered by ETH.
+A free `view` function anyone can call to confirm every WETH is covered by ETH.
 
-### 5.7 ERC-20 functions
+## 6. Test in Remix, Step by Step
 
-```solidity
-function transfer(address to, uint256 amount) external returns (bool) {
-    _transfer(msg.sender, to, amount);
-    return true;
-}
-
-function approve(address spender, uint256 amount) external returns (bool) {
-    if (spender == address(0)) revert ZeroAddress();
-    allowance[msg.sender][spender] = amount;
-    emit Approval(msg.sender, spender, amount);
-    return true;
-}
-
-function transferFrom(address from, address to, uint256 amount) external returns (bool) {
-    uint256 allowed = allowance[from][msg.sender];
-    if (allowed != type(uint256).max) {
-        if (allowed < amount) revert InsufficientAllowance(allowed, amount);
-        allowance[from][msg.sender] = allowed - amount;
-    }
-    _transfer(from, to, amount);
-    return true;
-}
-```
-
-- `transfer` — send your own WETH to another address.
-- `approve` — give another address (e.g. a DEX) permission to spend up to `amount` of your WETH.
-- `transferFrom` — the approved spender moves WETH from `from` to `to`. The allowance is reduced by `amount`. If the allowance is the maximum `uint256` ("unlimited approval"), it is not reduced, which saves gas.
-- They return `true` because the ERC-20 standard requires a boolean result.
-- These functions only move WETH between users; they never touch ETH, so `totalSupply` and the backing are not affected. Whoever holds the WETH can later unwrap it.
-
-### 5.8 Internal helpers
-
-```solidity
-function _transfer(address from, address to, uint256 amount) private {
-    if (to == address(0)) revert ZeroAddress();
-    uint256 balance = balanceOf[from];
-    if (balance < amount) revert InsufficientBalance(balance, amount);
-    balanceOf[from] = balance - amount;
-    balanceOf[to] += amount;
-    emit Transfer(from, to, amount);
-}
-
-function _mint(address to, uint256 amount) private {
-    totalSupply += amount;
-    balanceOf[to] += amount;
-    emit Transfer(address(0), to, amount);
-}
-
-function _burn(address from, uint256 amount) private {
-    balanceOf[from] -= amount;
-    totalSupply -= amount;
-    emit Transfer(from, address(0), amount);
-}
-```
-
-- `_transfer` — shared logic for `transfer` and `transferFrom`. Blocks sending to `0x0` (that would lose tokens without releasing ETH) and checks the balance.
-- `_mint` — the **only** place WETH is created, called only from `_deposit()`.
-- `_burn` — the **only** place WETH is destroyed, called only from `withdraw()`.
-- Mint and burn emit `Transfer` from / to `address(0)`, which is the ERC-20 convention wallets and explorers use to show new and destroyed tokens.
-- `private` means they cannot be called from outside, so nobody can mint WETH without sending ETH.
-- Solidity `0.8+` has built-in overflow / underflow checks, so `balanceOf[from] -= amount` would revert instead of wrapping around.
-
-## 6. Events and Errors
-
-**Events**
-
-| Event | When |
-|---|---|
-| `Deposit(account, amount)` | ETH wrapped |
-| `Withdrawal(account, amount)` | WETH unwrapped |
-| `Transfer(from, to, value)` | Any WETH movement; mint is `from = 0x0`, burn is `to = 0x0` |
-| `Approval(owner, spender, value)` | Allowance set |
-
-**Custom errors:** `ZeroAmount`, `InsufficientBalance`, `InsufficientAllowance`, `ZeroAddress`, `EthTransferFailed`, `ReentrantCall`.
-
-## 7. Try It in Remix
-
-1. Open [Remix IDE](https://remix.ethereum.org), create `WETH.sol`, and paste the code.
-2. **Compile** with Solidity `0.8.20` or newer.
-3. **Deploy** `WETH` (no constructor arguments).
-4. **Wrap:** in the *Value* field enter `1` and choose `ether`, then click `deposit`.
-   - `balanceOf(yourAddress)` → `1000000000000000000` (1 WETH)
+1. Open [Remix IDE](https://remix.ethereum.org) and create a file `WETH.sol`. Paste the code from this repo.
+2. Go to **Solidity Compiler**, choose version `0.8.20` or newer, and click **Compile WETH.sol**. Remix fetches OpenZeppelin `5.4.0` automatically from the import paths.
+3. Go to **Deploy & Run Transactions**. Pick **Remix VM** (or *Injected Provider – MetaMask* for Sepolia). Select `WETH` and click **Deploy** (no constructor arguments).
+4. **Check metadata** — click `name` → `Wrapped Ether`, `symbol` → `WETH`, `decimals` → `18`.
+5. **Wrap with `deposit`** — set **Value** to `1` and unit to `Ether`, then click `deposit`.
+   - `balanceOf(<your address>)` → `1000000000000000000`
    - `totalSupply` → `1000000000000000000`
    - `isFullyBacked` → `true`
-5. **Unwrap part:** set *Value* back to `0`, then call `withdraw` with `400000000000000000` (0.4 ETH).
-   - Your WETH balance → `0.6 WETH`, and your account gets `0.4 ETH` back.
-   - `totalSupply` → `0.6 WETH`, contract ETH balance → `0.6 ETH`, still fully backed.
-6. Try `withdraw` with more than your balance → reverts with `InsufficientBalance`.
+   - In the console, open the transaction logs: `Transfer` (from `0x0`) and `Deposit`.
+6. **Wrap with `receive`** — set **Value** to `1 Ether`, leave the **CALLDATA** box under *Low level interactions* empty and click **Transact**. Your balance becomes `2 WETH`.
+7. **Partial unwrap** — set **Value** back to `0`. Call `withdraw` with `500000000000000000` (0.5 ETH).
+   - `balanceOf` → `1.5 WETH`, your account gets `0.5 ETH` back
+   - `totalSupply` → `1.5 WETH`, `isFullyBacked` → `true`
+   - Logs: `Transfer` (to `0x0`) and `Withdrawal`.
+8. **Error cases**
+   - `withdraw(0)` → reverts with `ZeroAmount`.
+   - `withdraw` more than your balance → reverts with `InsufficientBalance`.
+   - `deposit` with Value `0` → reverts with `ZeroAmount`.
+9. **ERC-20 transfer** — `transfer(<second account>, 500000000000000000)`, switch to the second account, and call `withdraw(500000000000000000)`: the new holder can unwrap it.
+10. **Approve and transferFrom** — from account 1 call `approve(<account 2>, 100000000000000000)`, switch to account 2 and call `transferFrom(<account 1>, <account 2>, 100000000000000000)`.
 
-## 8. Tested Scenarios
+## 7. Tested Scenarios
 
-The contract was compiled and tested with Foundry (`forge test`) against these cases, all passing:
+Compiled and tested with Foundry against OpenZeppelin `5.4.0`, all passing:
 
-- Depositing mints WETH 1:1 (through `deposit()` and plain ETH transfers).
+- Depositing mints WETH 1:1, through `deposit()` and plain ETH transfers.
 - Partial withdraw burns the right amount and returns the same ETH.
 - Withdrawing more than the balance, or zero, reverts.
 - A **reentrancy attacker** contract that re-calls `withdraw()` from `receive()` is blocked; no ETH is stolen from other users.
 - If the receiver rejects ETH, the burn is reverted too.
 - WETH moved with `transfer` / `transferFrom` can be unwrapped by the new holder.
-- Fuzz test (256 random deposit/withdraw amounts): contract ETH always equals `totalSupply`.
+- Fuzz test (256 random deposit/withdraw amounts): contract ETH always equals `totalSupply()`.
